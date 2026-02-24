@@ -125,6 +125,7 @@ class TurbopufferDatasink(Datasink):
         id_column: str = "id",
         vector_column: str = "vector",
         batch_size: int = 10000,
+        delete_batch_size: int = 100,
         distance_metric: Literal[
             "cosine_distance", "euclidean_distance"
         ] = "cosine_distance",
@@ -151,6 +152,7 @@ class TurbopufferDatasink(Datasink):
         self.id_column = id_column
         self.vector_column = vector_column
         self.batch_size = batch_size
+        self.delete_batch_size = delete_batch_size
         self.distance_metric = distance_metric
 
         # Validate column configuration
@@ -396,4 +398,146 @@ class TurbopufferDatasink(Datasink):
             )
         except Exception as e:
             logger.error(f"Write failed for namespace '{ns_label}' after retries: {e}")
+            raise
+
+
+    def delete(
+        self,
+        blocks: Iterable[Block],
+        ctx: TaskContext,
+        filter_column: str = "id",
+    ) -> None:
+        """Delete documents from Turbopuffer by filter.
+
+        Reads values from ``filter_column`` in each block and issues
+        ``ns.write(delete_by_filter={filter_column: ["In", values]})``
+        for each batch.  Null values in ``filter_column`` are silently skipped.
+
+        Args:
+            blocks: Iterable of Ray data blocks.  Each row must contain a
+                column named ``filter_column`` whose value identifies the
+                document to delete.
+            ctx: Ray task context (passed by Ray Data, unused directly).
+            filter_column: Name of the column whose values are used as the
+                delete filter.  The same name is used as the attribute key in
+                ``delete_by_filter``.  Defaults to ``"id"``.
+        """
+        client = self._get_client()
+
+        for block in blocks:
+            accessor = BlockAccessor.for_block(block)
+            table = accessor.to_arrow()
+
+            if table.num_rows == 0:
+                continue
+
+            if self.namespace_column:
+                self._delete_multi_namespace(client, table, filter_column)
+            else:
+                if filter_column not in table.column_names:
+                    raise ValueError(
+                        f"Filter column '{filter_column}' not found in table. "
+                        f"Available columns: {table.column_names}"
+                    )
+
+                filter_values = [
+                    v
+                    for v in table.column(filter_column).to_pylist()
+                    if v is not None
+                ]
+                if not filter_values:
+                    continue
+
+                ns = client.namespace(self.namespace)
+                for i in range(0, len(filter_values), self.delete_batch_size):
+                    batch = filter_values[i : i + self.delete_batch_size]
+                    self._delete_batch_with_retry(
+                        ns, batch, self.namespace, filter_column
+                    )
+
+    def _delete_multi_namespace(
+        self,
+        client: "turbopuffer.Turbopuffer",
+        table: pa.Table,
+        filter_column: str,
+    ) -> None:
+        """Group rows by ``namespace_column`` and delete from each namespace."""
+        group_col_name = self.namespace_column
+
+        if group_col_name not in table.column_names:
+            raise ValueError(
+                f"Namespace column '{group_col_name}' not found in table. "
+                f"Available columns: {table.column_names}"
+            )
+
+        ns_col = table.column(group_col_name)
+        if pc.any(pc.is_null(ns_col)).as_py():
+            raise ValueError(
+                f"Namespace column '{group_col_name}' contains null values; "
+                "fill or drop them before deleting with namespace_column."
+            )
+
+        sort_key = SortKey(key=group_col_name, descending=False)
+        sorted_table = transform_pyarrow.sort(table, sort_key)
+        block_accessor = ArrowBlockAccessor.for_block(sorted_table)
+
+        for (namespace_name,), group_table in block_accessor._iter_groups_sorted(
+            sort_key
+        ):
+            if filter_column not in group_table.column_names:
+                raise ValueError(
+                    f"Filter column '{filter_column}' not found in table. "
+                    f"Available columns: {group_table.column_names}"
+                )
+
+            filter_values = [
+                v
+                for v in group_table.column(filter_column).to_pylist()
+                if v is not None
+            ]
+            if not filter_values:
+                continue
+
+            ns = client.namespace(namespace_name)
+            for i in range(0, len(filter_values), self.delete_batch_size):
+                batch = filter_values[i : i + self.delete_batch_size]
+                self._delete_batch_with_retry(ns, batch, namespace_name, filter_column)
+
+    def _delete_batch_with_retry(
+        self,
+        namespace: "turbopuffer.Namespace",
+        filter_values: list,
+        namespace_name: Optional[str] = None,
+        filter_column: str = "id",
+    ) -> None:
+        """Delete a batch of documents via filter with exponential backoff retry.
+
+        Issues ``namespace.write(delete_by_filter={filter_column: ["In", filter_values]})``.
+
+        Args:
+            namespace: The Turbopuffer namespace object to delete from.
+            filter_values: List of values to match against ``filter_column``.
+            namespace_name: Human-readable namespace name for log messages.
+                Falls back to ``self.namespace`` when not provided.
+            filter_column: Attribute name used as the filter key in
+                ``delete_by_filter``.  Defaults to ``"id"``.
+        """
+        ns_label = namespace_name or self.namespace
+        try:
+            call_with_retry(
+                lambda: namespace.write(
+                    delete_by_filter={filter_column: ["In", filter_values]},
+                    distance_metric=self.distance_metric,
+                ),
+                description=f"delete {len(filter_values)} documents from namespace '{ns_label}'",
+                max_attempts=5,
+                max_backoff_s=32,
+            )
+            logger.info(
+                f"Deleted {len(filter_values)} documents from namespace '{ns_label}'"
+            )
+        except Exception as e:
+            logger.error(
+                f"Delete failed for namespace '{ns_label}' after retries: {e}"
+            )
             raise

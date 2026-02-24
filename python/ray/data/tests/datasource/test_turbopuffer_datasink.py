@@ -11,6 +11,9 @@ Organized by critical paths:
 8. Streaming behavior
 9. Multi-namespace writes
 10. Serialization
+11. Delete batch retry
+12. Delete orchestration (single namespace)
+13. Multi-namespace delete
 """
 
 import pickle
@@ -607,6 +610,253 @@ class TestSerialization:
         assert unpickled.namespace is None
         assert unpickled.namespace_column == "tenant"
         assert unpickled._client is None
+
+
+# =============================================================================
+# 11. Delete batch retry
+# =============================================================================
+
+
+class TestDeleteBatchWithRetry:
+    """Tests for _delete_batch_with_retry."""
+
+    def test_success_first_try(self, sink):
+        """Uses 'id' as the default filter key."""
+        namespace = MagicMock()
+
+        sink._delete_batch_with_retry(namespace, ["doc-1", "doc-2"])
+
+        namespace.write.assert_called_once_with(
+            delete_by_filter={"id": ["In", ["doc-1", "doc-2"]]},
+            distance_metric="cosine_distance",
+        )
+
+    def test_retries_then_succeeds(self, sink, monkeypatch):
+        """Transient failures are retried."""
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+        namespace = MagicMock()
+        attempts = {"count": 0}
+
+        def flaky_write(*args, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                raise RuntimeError("temporary error")
+
+        namespace.write.side_effect = flaky_write
+
+        sink._delete_batch_with_retry(namespace, ["doc-1"])
+
+        assert attempts["count"] == 3
+
+    def test_exhausts_retries_and_raises(self, sink, monkeypatch):
+        """Persistent failures exhaust retries and raise."""
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+        namespace = MagicMock()
+        namespace.write.side_effect = RuntimeError("persistent error")
+
+        with pytest.raises(RuntimeError, match="persistent error"):
+            sink._delete_batch_with_retry(namespace, ["doc-1"])
+
+        assert namespace.write.call_count == 5  # max_attempts=5
+
+# =============================================================================
+# 12. Delete orchestration (single namespace)
+# =============================================================================
+
+
+class TestDeleteOrchestration:
+    """Tests for delete() in single-namespace mode."""
+
+    def test_delete_single_namespace_basic(self, sink):
+        """Basic delete routes filter values to namespace with correct name."""
+        table = pa.table({"id": ["d1", "d2", "d3"]})
+        delete_calls = []
+
+        def capture_delete(_ns, filter_values, _ns_name=None, _fc="id"):
+            delete_calls.append(list(filter_values))
+
+        with patch.object(sink, "_get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_get_client.return_value = mock_client
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=capture_delete
+            ):
+                sink.delete([table], ctx=None)
+
+        assert delete_calls == [["d1", "d2", "d3"]]
+        mock_client.namespace.assert_called_with("default_ns")
+
+    def test_delete_skips_empty_blocks(self, sink):
+        """Empty blocks don't trigger namespace deletes."""
+        empty_table = pa.table({"id": pa.array([], type=pa.string())})
+
+        with patch.object(sink, "_get_client"):
+            with patch.object(sink, "_delete_batch_with_retry") as mock_delete:
+                sink.delete([empty_table], ctx=None)
+
+        mock_delete.assert_not_called()
+
+    def test_delete_missing_filter_column_raises(self, sink):
+        """Missing filter column raises ValueError."""
+        table = pa.table({"other_col": [1, 2]})
+
+        with patch.object(sink, "_get_client", return_value=MagicMock()):
+            with pytest.raises(ValueError, match="Filter column.*not found"):
+                sink.delete([table], ctx=None)
+
+    def test_delete_filters_null_values(self, sink):
+        """Null filter values are silently dropped before deleting."""
+        table = pa.table({"id": ["d1", None, "d3"]})
+        captured = []
+
+        def capture_delete(_ns, filter_values, _ns_name=None, _fc="id"):
+            captured.extend(filter_values)
+
+        with patch.object(sink, "_get_client", return_value=MagicMock()):
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=capture_delete
+            ):
+                sink.delete([table], ctx=None)
+
+        assert captured == ["d1", "d3"]
+
+    def test_delete_batches_large_value_lists(self):
+        """Values exceeding delete_batch_size are split into multiple calls."""
+        sink = make_sink(delete_batch_size=3)
+        ids = [f"doc-{i}" for i in range(7)]
+        table = pa.table({"id": ids})
+        batch_sizes = []
+
+        def track_delete(_ns, batch, _ns_name=None, _fc="id"):
+            batch_sizes.append(len(batch))
+
+        with patch.object(sink, "_get_client", return_value=MagicMock()):
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=track_delete
+            ):
+                sink.delete([table], ctx=None)
+
+        assert batch_sizes == [3, 3, 1]
+
+
+# =============================================================================
+# 13. Multi-namespace delete
+# =============================================================================
+
+
+class TestMultiNamespaceDelete:
+    """Tests for delete() and _delete_multi_namespace in multi-namespace mode."""
+
+    def test_routes_deletes_to_correct_namespaces(self):
+        """Rows are grouped by namespace_column and deleted from the right ns."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        table = pa.table(
+            {
+                "tenant": ["ns_a", "ns_b", "ns_a"],
+                "id": ["d1", "d2", "d3"],
+            }
+        )
+        deletes = {}  # namespace_name -> accumulated filter values
+
+        def track_delete(_ns, filter_values, namespace_name=None, _fc="id"):
+            deletes.setdefault(namespace_name, []).extend(filter_values)
+
+        mock_client = MagicMock()
+        mock_client.namespace.return_value = MagicMock()
+        with patch.object(sink, "_get_client", return_value=mock_client):
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=track_delete
+            ):
+                sink.delete([table], ctx=None)
+
+        assert set(deletes["ns_a"]) == {"d1", "d3"}
+        assert set(deletes["ns_b"]) == {"d2"}
+
+    def test_delete_filter_column_forwarded_in_multi_namespace(self):
+        """filter_column is passed through to _delete_batch_with_retry per group."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        table = pa.table(
+            {
+                "tenant": ["ns_a"],
+                "page_id": ["p1"],
+            }
+        )
+        filter_cols_seen = []
+
+        def track_delete(_ns, _fv, _ns_name=None, filter_col="id"):
+            filter_cols_seen.append(filter_col)
+
+        mock_client = MagicMock()
+        mock_client.namespace.return_value = MagicMock()
+        with patch.object(sink, "_get_client", return_value=mock_client):
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=track_delete
+            ):
+                sink.delete([table], ctx=None, filter_column="page_id")
+
+        assert filter_cols_seen == ["page_id"]
+
+    def test_delete_missing_namespace_column_raises(self):
+        """Missing namespace column in data raises ValueError."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        table = pa.table({"id": ["d1"]})
+
+        with patch.object(sink, "_get_client", return_value=MagicMock()):
+            with pytest.raises(ValueError, match="Namespace column.*not found"):
+                sink.delete([table], ctx=None)
+
+    def test_delete_null_namespace_values_raise(self):
+        """Null values in the namespace column raise ValueError."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        table = pa.table(
+            {
+                "tenant": ["ns_a", None],
+                "id": ["d1", "d2"],
+            }
+        )
+
+        with patch.object(sink, "_get_client", return_value=MagicMock()):
+            with pytest.raises(ValueError, match="contains null values"):
+                sink.delete([table], ctx=None)
+
+    def test_delete_skips_empty_blocks_in_multi_namespace(self):
+        """Empty blocks are skipped in multi-namespace delete mode."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        empty_table = pa.table(
+            {
+                "tenant": pa.array([], type=pa.string()),
+                "id": pa.array([], type=pa.string()),
+            }
+        )
+
+        mock_client = MagicMock()
+        with patch.object(sink, "_get_client", return_value=mock_client):
+            with patch.object(sink, "_delete_batch_with_retry") as mock_delete:
+                sink.delete([empty_table], ctx=None)
+
+        mock_delete.assert_not_called()
+
+    def test_delete_multiple_blocks_multi_namespace(self):
+        """Multiple blocks are each processed for multi-namespace deletes."""
+        sink = make_sink(namespace=None, namespace_column="tenant")
+        blocks = [
+            pa.table({"tenant": ["ns_a"], "id": ["d1"]}),
+            pa.table({"tenant": ["ns_b"], "id": ["d2"]}),
+        ]
+        deletes = {}
+
+        def track_delete(_ns, filter_values, namespace_name=None, _fc="id"):
+            deletes.setdefault(namespace_name, []).extend(filter_values)
+
+        mock_client = MagicMock()
+        mock_client.namespace.return_value = MagicMock()
+        with patch.object(sink, "_get_client", return_value=mock_client):
+            with patch.object(
+                sink, "_delete_batch_with_retry", side_effect=track_delete
+            ):
+                sink.delete(blocks, ctx=None)
+
+        assert deletes == {"ns_a": ["d1"], "ns_b": ["d2"]}
 
 
 if __name__ == "__main__":
